@@ -1,62 +1,106 @@
-<p align="center">
-  <a href="https://www.medusajs.com">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://user-images.githubusercontent.com/59018053/229103275-b5e482bb-4601-46e6-8142-244f531cebdb.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://user-images.githubusercontent.com/59018053/229103726-e5b529a3-9b3f-4970-8a1f-c6af37f087bf.svg">
-    <img alt="Medusa logo" src="https://user-images.githubusercontent.com/59018053/229103726-e5b529a3-9b3f-4970-8a1f-c6af37f087bf.svg">
-    </picture>
-  </a>
-</p>
-<h1 align="center">
-  Medusa
-</h1>
+# Repro: `medusaIntegrationTestRunner` `TRUNCATE`/`SELECT` deadlock (Medusa 2.16.0)
 
-<h4 align="center">
-  <a href="https://docs.medusajs.com">Documentation</a> |
-  <a href="https://www.medusajs.com">Website</a>
-</h4>
+Minimal reproduction of a **test-runner teardown deadlock**: `medusaIntegrationTestRunner`'s `afterEach` waits for workflows with `waitWorkflowExecutions` and then truncates the schema — but that wait returns *before* event-triggered background workflows finish. A straggler workflow's reads/writes then race the teardown `TRUNCATE`, and PostgreSQL aborts one side with a deadlock between `TRUNCATE` and `SELECT`.
 
-<p align="center">
-  Building blocks for digital commerce
-</p>
-<p align="center">
-  <a href="https://github.com/medusajs/medusa/blob/master/CONTRIBUTING.md">
-    <img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat" alt="PRs welcome!" />
-  </a>
-    <a href="https://www.producthunt.com/posts/medusa"><img src="https://img.shields.io/badge/Product%20Hunt-%231%20Product%20of%20the%20Day-%23DA552E" alt="Product Hunt"></a>
-  <a href="https://discord.gg/xpCwq3Kfn8">
-    <img src="https://img.shields.io/badge/chat-on%20discord-7289DA.svg" alt="Discord Chat" />
-  </a>
-  <a href="https://twitter.com/intent/follow?screen_name=medusajs">
-    <img src="https://img.shields.io/twitter/follow/medusajs.svg?label=Follow%20@medusajs" alt="Follow @medusajs" />
-  </a>
-</p>
+> **Branch:** `v2.16.0` (`afterEach` `TRUNCATE` reset). On 2.17.0 the reset was rewritten to drop/recreate the DB from a template in `beforeEach`; the *same* underlying race then surfaces as **data corruption** instead of a deadlock — see branch **`v2.17.0`**.
+>
+> **Related issue:** <!-- ISSUE_URL placeholder -->
 
-## Compatibility
+## What it reproduces
 
-This starter is compatible with versions >= 2 of `@medusajs/medusa`. 
+On 2.16.0 the runner's `afterEach` is:
 
-## Getting Started
+```ts
+await waitWorkflowExecutions(this.globalContainer)
+await this.dbUtils.teardown({ schema }) // TRUNCATE <all tables>
+```
 
-Visit the [Quickstart Guide](https://docs.medusajs.com/learn/installation) to set up a server.
+`waitWorkflowExecutions` is a single-shot, exit-on-first-zero poll, so when an event-triggered workflow is still pending (its `workflow_execution` row not yet inserted), the wait returns and `TRUNCATE` starts. `TRUNCATE` takes `ACCESS EXCLUSIVE` on every table while the straggler workflow holds/acquires locks in a different order → deadlock:
 
-Visit the [Docs](https://docs.medusajs.com/learn/installation#get-started) to learn more about our system requirements.
+```
+deadlock detected
+... while executing TRUNCATE ...  /  ... while executing SELECT ...
+```
 
-## What is Medusa
+## How it works
 
-Medusa is a set of commerce modules and tools that allow you to build rich, reliable, and performant commerce applications without reinventing core commerce logic. The modules can be customized and used to build advanced ecommerce stores, marketplaces, or any product that needs foundational commerce primitives. All modules are open-source and freely available on npm.
+- `POST /trigger-emit` runs `emitPaymentCapturedWorkflow`, which emits `payment.captured` (`src/api/trigger-emit/route.ts`, `src/workflows/emit-payment-captured.ts`).
+- Three subscribers (`src/subscribers/payment-captured-{1,2,3}.ts`) each run `cascadeSideEffectWorkflow` fire-and-forget.
+- `cascadeSideEffectWorkflow` (`src/workflows/cascade-side-effect.ts`) creates a product (with options/variants) via `createProductsWorkflow` — writing across several related tables.
+- The spec (`integration-tests/http/teardown-deadlock.spec.ts`) hits the route in a loop and asserts only on the response; the deadlock is thrown by the runner's teardown, not by the assertions.
 
-Learn more about [Medusa’s architecture](https://docs.medusajs.com/learn/introduction/architecture) and [commerce modules](https://docs.medusajs.com/learn/fundamentals/modules/commerce-modules) in the Docs.
+## Prerequisites
 
-## Community & Contributions
+- Node.js >= 20
+- Yarn
+- A reachable PostgreSQL (14+). The runner creates/drops databases (via `pg-god`) and truncates the schema, so use a user with `CREATEDB`; the example below uses the `postgres` superuser.
 
-The community and core team are available in [GitHub Discussions](https://github.com/medusajs/medusa/discussions), where you can ask for support, discuss roadmap, and share ideas.
+### Start PostgreSQL with Docker
 
-Join our [Discord server](https://discord.com/invite/medusajs) to meet other community members.
+```bash
+docker run --name medusa-repro-pg \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=postgres \
+  -p 5432:5432 \
+  -d postgres:16
+```
 
-## Other channels
+### Environment
 
-- [GitHub Issues](https://github.com/medusajs/medusa/issues)
-- [Twitter](https://twitter.com/medusajs)
-- [LinkedIn](https://www.linkedin.com/company/medusajs)
-- [Medusa Blog](https://medusajs.com/blog/)
+The repo ships an `.env.test` matching the Docker command above:
+
+```bash
+DB_HOST=localhost
+DB_USERNAME=postgres
+DB_PASSWORD=postgres
+# DB_PORT defaults to 5432
+DATABASE_URL=postgres://postgres:postgres@localhost/medusa-medusa-repro-deadlock
+```
+
+Notes:
+- The test runner derives its own per-Jest-worker database name and overrides `DATABASE_URL`; you only need PostgreSQL reachable at `localhost:5432` with `postgres`/`postgres`.
+- `REDIS_URL` is present but unused — no Redis modules are configured, so the default **in-memory** event bus and workflow engine are used.
+
+## Run it
+
+```bash
+yarn install
+yarn test:integration:http
+```
+
+The failure is non-deterministic; run it a few times:
+
+```bash
+for i in $(seq 1 10); do
+  yarn test:integration:http || { echo "FAILED on run $i"; break; }
+done
+```
+
+## Expected (intermittent) failure
+
+A teardown deadlock between `TRUNCATE` and a concurrent `SELECT`:
+
+```
+Error during database teardown: deadlock detected
+DETAIL: Process A waits for AccessExclusiveLock on relation X ...; blocked by process B.
+        Process B waits for AccessShareLock on relation Y ...; blocked by process A.
+... while executing TRUNCATE ...  /  ... while executing SELECT ...
+```
+
+### Confirm it is the cascade
+
+Comment out the `src/subscribers/payment-captured-*.ts` files (so `payment.captured` has no subscribers) and re-run: the deadlock disappears. Re-enable them to restore the failure.
+
+## Amplifying the race
+
+- Increase the number of subscriber files and/or the iteration count in the spec.
+- Make `cascadeSideEffectWorkflow` do more DB work (more products/variants, more `*.runAsStep` workflows) so the straggler holds locks across more tables for longer.
+
+## Key files
+
+- `integration-tests/http/teardown-deadlock.spec.ts` — the failing suite.
+- `src/api/trigger-emit/route.ts` — endpoint that emits `payment.captured`.
+- `src/workflows/emit-payment-captured.ts` — emits the event.
+- `src/workflows/cascade-side-effect.ts` — the background workflow that writes to the DB.
+- `src/subscribers/payment-captured-{1,2,3}.ts` — fan-out subscribers.
