@@ -1,62 +1,107 @@
-<p align="center">
-  <a href="https://www.medusajs.com">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://user-images.githubusercontent.com/59018053/229103275-b5e482bb-4601-46e6-8142-244f531cebdb.svg">
-    <source media="(prefers-color-scheme: light)" srcset="https://user-images.githubusercontent.com/59018053/229103726-e5b529a3-9b3f-4970-8a1f-c6af37f087bf.svg">
-    <img alt="Medusa logo" src="https://user-images.githubusercontent.com/59018053/229103726-e5b529a3-9b3f-4970-8a1f-c6af37f087bf.svg">
-    </picture>
-  </a>
-</p>
-<h1 align="center">
-  Medusa
-</h1>
+# Repro: `medusaIntegrationTestRunner` template-restore data corruption (Medusa 2.17.0)
 
-<h4 align="center">
-  <a href="https://docs.medusajs.com">Documentation</a> |
-  <a href="https://www.medusajs.com">Website</a>
-</h4>
+Minimal reproduction of a **test-runner reset race**: `medusaIntegrationTestRunner`'s `afterEach` waits for workflows with `waitWorkflowExecutions`, but that wait returns *before* event-triggered background workflows finish. On 2.17.0 the per-test database reset happens in the **next** test's `beforeEach` by dropping and recreating the DB from a template — so a straggler workflow writes its rows into the freshly-restored database, and a test that assumes a clean DB intermittently sees leaked data (data corruption). It can also surface as a failed restore or a terminated workflow connection.
 
-<p align="center">
-  Building blocks for digital commerce
-</p>
-<p align="center">
-  <a href="https://github.com/medusajs/medusa/blob/master/CONTRIBUTING.md">
-    <img src="https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat" alt="PRs welcome!" />
-  </a>
-    <a href="https://www.producthunt.com/posts/medusa"><img src="https://img.shields.io/badge/Product%20Hunt-%231%20Product%20of%20the%20Day-%23DA552E" alt="Product Hunt"></a>
-  <a href="https://discord.gg/xpCwq3Kfn8">
-    <img src="https://img.shields.io/badge/chat-on%20discord-7289DA.svg" alt="Discord Chat" />
-  </a>
-  <a href="https://twitter.com/intent/follow?screen_name=medusajs">
-    <img src="https://img.shields.io/twitter/follow/medusajs.svg?label=Follow%20@medusajs" alt="Follow @medusajs" />
-  </a>
-</p>
+> **Branch:** `v2.17.0` (template-restore reset). The pre-2.17 behavior — where the same race instead produced a `TRUNCATE`/`SELECT` deadlock at teardown — is on branch **`v2.16.0`**.
+>
+> **Related issue:** <!-- ISSUE_URL placeholder -->
 
-## Compatibility
+## What it reproduces
 
-This starter is compatible with versions >= 2 of `@medusajs/medusa`. 
+The runner's `afterEach` only does `await waitWorkflowExecutions(...)` (no reset). The reset moved into `beforeEach`, which runs `DROP DATABASE` + `CREATE DATABASE ... WITH TEMPLATE` and force-terminates connections (`pg_terminate_backend`/`pg_cancel_backend`). `waitWorkflowExecutions` is a single-shot, exit-on-first-zero poll, so when an event-triggered workflow is still pending (its `workflow_execution` row not yet inserted), the wait returns and the next `beforeEach` restore races it. Depending on timing you get:
 
-## Getting Started
+- **Data corruption (asserted here):** the straggler creates a product *after* the restore, so the next test sees a non-empty catalog.
+- **Restore failure:** the straggler keeps the DB busy, the drop fails with `... is being accessed by other users`, and `beforeEach` throws — failing the next test for an unrelated reason.
+- **Connection-termination error:** the straggler's query is killed mid-flight (`terminating connection due to administrator command`).
 
-Visit the [Quickstart Guide](https://docs.medusajs.com/learn/installation) to set up a server.
+## How it works
 
-Visit the [Docs](https://docs.medusajs.com/learn/installation#get-started) to learn more about our system requirements.
+- `POST /trigger-emit` runs `emitPaymentCapturedWorkflow`, which emits `payment.captured` (`src/api/trigger-emit/route.ts`, `src/workflows/emit-payment-captured.ts`).
+- Three subscribers (`src/subscribers/payment-captured-{1,2,3}.ts`) each run `cascadeSideEffectWorkflow` fire-and-forget.
+- `cascadeSideEffectWorkflow` (`src/workflows/cascade-side-effect.ts`) creates a product with 2 options × 4 variants via `createProductsWorkflow` and runs a `useQueryGraphStep` read — real, multi-table DB work that keeps the straggler busy.
+- The spec (`integration-tests/http/teardown-deadlock.spec.ts`) alternates a `trigger #N` test (hits the route) with a `clean #N` test asserting the product count is `0` after the `beforeEach` restore.
 
-## What is Medusa
+## Prerequisites
 
-Medusa is a set of commerce modules and tools that allow you to build rich, reliable, and performant commerce applications without reinventing core commerce logic. The modules can be customized and used to build advanced ecommerce stores, marketplaces, or any product that needs foundational commerce primitives. All modules are open-source and freely available on npm.
+- Node.js >= 20
+- Yarn
+- A reachable PostgreSQL (14+). The runner creates/drops databases and copies templates, and it force-terminates backends, so use a **superuser** (the example below uses `postgres`), which satisfies `CREATEDB`, ownership for `ALTER DATABASE ... ALLOW_CONNECTIONS`, and `pg_terminate_backend`/`pg_cancel_backend`.
 
-Learn more about [Medusa’s architecture](https://docs.medusajs.com/learn/introduction/architecture) and [commerce modules](https://docs.medusajs.com/learn/fundamentals/modules/commerce-modules) in the Docs.
+### Start PostgreSQL with Docker
 
-## Community & Contributions
+```bash
+docker run --name medusa-repro-pg \
+  -e POSTGRES_USER=postgres \
+  -e POSTGRES_PASSWORD=postgres \
+  -e POSTGRES_DB=postgres \
+  -p 5432:5432 \
+  -d postgres:16
+```
 
-The community and core team are available in [GitHub Discussions](https://github.com/medusajs/medusa/discussions), where you can ask for support, discuss roadmap, and share ideas.
+### Environment
 
-Join our [Discord server](https://discord.com/invite/medusajs) to meet other community members.
+The repo ships an `.env.test` matching the Docker command above:
 
-## Other channels
+```bash
+DB_HOST=localhost
+DB_USERNAME=postgres
+DB_PASSWORD=postgres
+# DB_PORT defaults to 5432
+DATABASE_URL=postgres://postgres:postgres@localhost/medusa-medusa-repro-deadlock
+```
 
-- [GitHub Issues](https://github.com/medusajs/medusa/issues)
-- [Twitter](https://twitter.com/medusajs)
-- [LinkedIn](https://www.linkedin.com/company/medusajs)
-- [Medusa Blog](https://medusajs.com/blog/)
+Notes:
+- The test runner derives its own per-Jest-worker database name and overrides `DATABASE_URL`; you only need PostgreSQL reachable at `localhost:5432` with `postgres`/`postgres`.
+- `REDIS_URL` is present but unused — no Redis modules are configured, so the default **in-memory** event bus and workflow engine are used.
+
+## Run it
+
+```bash
+yarn install
+yarn test:integration:http
+```
+
+The failure is non-deterministic; run it a few times:
+
+```bash
+for i in $(seq 1 10); do
+  yarn test:integration:http || { echo "FAILED on run $i"; break; }
+done
+```
+
+## Expected (intermittent) failure
+
+A `clean #N` test fails because a straggler cascade workflow leaked a product into the restored database:
+
+```
+● test-runner reset race repro › clean #7: database starts empty after restore
+  expect(received).toEqual(expected)
+  Expected: 0
+  Received: 1
+```
+
+You may instead see a restore failure thrown from the next test's `beforeEach`:
+
+```
+Error restoring database from template:
+database "medusa-medusa-repro-deadlock-integration-1" is being accessed by other users
+```
+
+or a terminated background-workflow connection (`terminating connection due to administrator command`, `canceling statement due to user request`) in the logs — all the same root cause.
+
+### Confirm it is the cascade
+
+Comment out the `src/subscribers/payment-captured-*.ts` files (so `payment.captured` has no subscribers) and re-run: the failures disappear. Re-enable them to restore the failure.
+
+## Amplifying the race
+
+- Increase the number of subscriber files and/or the iteration count in the spec.
+- Make `cascadeSideEffectWorkflow` do more DB work (more products/variants, more graph reads, additional `*.runAsStep` workflows) so the straggler is busy across the `beforeEach` restore window.
+
+## Key files
+
+- `integration-tests/http/teardown-deadlock.spec.ts` — the failing suite.
+- `src/api/trigger-emit/route.ts` — endpoint that emits `payment.captured`.
+- `src/workflows/emit-payment-captured.ts` — emits the event.
+- `src/workflows/cascade-side-effect.ts` — the background workflow that writes to the DB.
+- `src/subscribers/payment-captured-{1,2,3}.ts` — fan-out subscribers.
